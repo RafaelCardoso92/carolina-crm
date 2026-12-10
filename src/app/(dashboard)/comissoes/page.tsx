@@ -1,5 +1,7 @@
 export const dynamic = "force-dynamic"
 
+import Link from "next/link"
+import type { Session } from "next-auth"
 import { prisma } from "@/lib/prisma"
 import { auth } from "@/lib/auth"
 import { userScopedWhere, getEffectiveUserId } from "@/lib/api-auth"
@@ -12,14 +14,51 @@ const meses = [
   "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"
 ]
 
-export default async function ComissoesPage({ searchParams }: { searchParams: Promise<{ ano?: string }> }) {
+const TABS = [
+  { id: "resumo", label: "Comissões e prémios" },
+  { id: "reconciliacao", label: "Reconciliação" }
+] as const
+
+export default async function ComissoesPage({ searchParams }: { searchParams: Promise<{ ano?: string; tab?: string }> }) {
   const session = await auth()
   if (!session?.user) return null
+  const params = await searchParams
+  const tab = params.tab === "reconciliacao" ? "reconciliacao" : "resumo"
+
+  return (
+    <div>
+      <div className="mb-4">
+        <h1 className="text-2xl md:text-3xl font-bold text-foreground">Comissões</h1>
+      </div>
+
+      <nav className="mb-6 flex gap-1 border-b border-border" aria-label="Secções de comissões">
+        {TABS.map(t => (
+          <Link
+            key={t.id}
+            href={t.id === "resumo" ? "/comissoes" : `/comissoes?tab=${t.id}`}
+            aria-current={tab === t.id ? "page" : undefined}
+            className={`-mb-px border-b-2 px-4 py-2.5 text-sm font-semibold transition ${
+              tab === t.id
+                ? "border-primary text-primary"
+                : "border-transparent text-muted-foreground hover:text-foreground hover:border-border"
+            }`}
+          >
+            {t.label}
+          </Link>
+        ))}
+      </nav>
+
+      {tab === "resumo" ? await Resumo(session, params.ano) : await Reconciliacao(session)}
+    </div>
+  )
+}
+
+async function Resumo(session: Session, anoParam?: string) {
   const anoAtual = new Date().getFullYear()
   const anosResumo = [...new Set([anoAtual, ...(await prisma.venda.findMany({
     where: { cliente: userScopedWhere(session) }, select: { ano: true }, distinct: ["ano"]
   })).map(v => v.ano)])].sort((a, b) => b - a)
-  const anoPedido = Number((await searchParams).ano)
+  const anoPedido = Number(anoParam)
   const anoResumo = anosResumo.includes(anoPedido) ? anoPedido : anoAtual
 
   // Current effective commission rate + per-seller history (so the seller can
@@ -32,6 +71,33 @@ export default async function ComissoesPage({ searchParams }: { searchParams: Pr
     take: 5
   })
 
+  return (
+    <>
+      <div className="mb-6 rounded-lg border border-border bg-card p-4">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <span className="text-sm text-muted-foreground">A tua taxa de comissão atual:</span>
+          <span className="text-2xl font-bold text-foreground">{taxaAtual}%</span>
+          {historicoTaxas[0]?.dataFim === null && historicoTaxas[0] && (
+            <span className="text-sm text-muted-foreground">
+              desde {new Date(historicoTaxas[0].dataInicio).toLocaleDateString("pt-PT")}
+            </span>
+          )}
+        </div>
+        {historicoTaxas.length > 1 && (
+          <div className="mt-2 text-xs text-muted-foreground">
+            Histórico: {historicoTaxas.map(h =>
+              `${Number(h.percentagem)}% (${new Date(h.dataInicio).toLocaleDateString("pt-PT")}${h.dataFim ? ` – ${new Date(h.dataFim).toLocaleDateString("pt-PT")}` : " – atual"})`
+            ).join(" · ")}
+          </div>
+        )}
+      </div>
+
+      <ResumoAnual ano={anoResumo} userFilter={userScopedWhere(session)} anos={anosResumo} />
+    </>
+  )
+}
+
+async function Reconciliacao(session: Session) {
   const reconciliacoes = await prisma.reconciliacaoComissoes.findMany({
     where: { ...userScopedWhere(session) },
     include: {
@@ -87,43 +153,13 @@ export default async function ComissoesPage({ searchParams }: { searchParams: Pr
   }))
 
   return (
-    <div>
-      <div className="mb-6">
-        <h1 className="text-2xl md:text-3xl font-bold text-foreground">Comissões</h1>
-      </div>
-
-      <ResumoAnual ano={anoResumo} userFilter={userScopedWhere(session)} anos={anosResumo} />
-
-      <div className="mb-6">
-        <h2 className="text-lg font-semibold text-foreground">Reconciliação de comissões</h2>
-        <p className="text-muted-foreground mt-1">Compare os pagamentos do mapa de comissões com o sistema</p>
-      </div>
-
-      {/* Current commission rate card */}
-      <div className="mb-6 rounded-lg border border-border bg-card p-4">
-        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-          <span className="text-sm text-muted-foreground">A tua taxa de comissão atual:</span>
-          <span className="text-2xl font-bold text-foreground">{taxaAtual}%</span>
-          {historicoTaxas[0]?.dataFim === null && historicoTaxas[0] && (
-            <span className="text-sm text-muted-foreground">
-              desde {new Date(historicoTaxas[0].dataInicio).toLocaleDateString("pt-PT")}
-            </span>
-          )}
-        </div>
-        {historicoTaxas.length > 1 && (
-          <div className="mt-2 text-xs text-muted-foreground">
-            Histórico: {historicoTaxas.map(h =>
-              `${Number(h.percentagem)}% (${new Date(h.dataInicio).toLocaleDateString("pt-PT")}${h.dataFim ? ` – ${new Date(h.dataFim).toLocaleDateString("pt-PT")}` : " – atual"})`
-            ).join(" · ")}
-          </div>
-        )}
-      </div>
-
+    <>
+      <p className="mb-6 text-muted-foreground">Compare os pagamentos do mapa de comissões com o sistema</p>
       <ComissoesView
         reconciliacoes={reconciliacoesTyped}
         meses={meses}
         anosDisponiveis={Array.from(years).sort((a, b) => b - a)}
       />
-    </div>
+    </>
   )
 }

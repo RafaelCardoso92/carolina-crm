@@ -98,7 +98,18 @@ const discrepanciaLabels: Record<TipoDiscrepanciaComissao, string> = {
   COBRANCA_NAO_EXISTE: "Cobrança não registada",
   PARCELA_NAO_EXISTE: "Parcela não encontrada",
   PAGAMENTO_EXTRA_SISTEMA: "Extra no sistema",
-  PAGAMENTO_EXTRA_PDF: "Não pago este mês"
+  PAGAMENTO_EXTRA_PDF: "Não marcado como pago"
+}
+
+// One colour per problem; a missing client is the most serious (solid red)
+const discrepanciaCores: Record<TipoDiscrepanciaComissao, string> = {
+  CLIENTE_NAO_EXISTE: "bg-red-600 text-white font-bold",
+  COBRANCA_NAO_EXISTE: "bg-orange-100 text-orange-800",
+  PAGAMENTO_EXTRA_PDF: "bg-sky-100 text-sky-800",
+  COMISSAO_DIFERENTE: "bg-pink-100 text-pink-800",
+  VALOR_DIFERENTE: "bg-yellow-100 text-yellow-800",
+  PARCELA_NAO_EXISTE: "bg-slate-200 text-slate-800",
+  PAGAMENTO_EXTRA_SISTEMA: "bg-indigo-100 text-indigo-800"
 }
 
 export default function ComissoesView({ reconciliacoes: initialReconciliacoes, meses, anosDisponiveis }: Props) {
@@ -1184,6 +1195,8 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
                               className={`${
                                 item.corresponde || item.resolvido
                                   ? "bg-green-500/5 hover:bg-green-500/10"
+                                  : item.tipoDiscrepancia === "CLIENTE_NAO_EXISTE"
+                                  ? "bg-red-500/15 hover:bg-red-500/20"
                                   : "bg-red-500/5 hover:bg-red-500/10"
                               } ${isCI ? "border-l-4 border-l-orange-400" : "border-l-4 border-l-blue-400"} transition`}
                             >
@@ -1243,7 +1256,12 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
                                       Resolvido
                                     </span>
                                   ) : (
-                                    <span className="px-2 py-1 rounded-full text-xs font-semibold bg-red-100 text-red-700">
+                                    <span className={`px-2 py-1 rounded-full text-xs font-semibold flex items-center gap-1 ${item.tipoDiscrepancia ? discrepanciaCores[item.tipoDiscrepancia] : "bg-red-100 text-red-700"}`}>
+                                      {item.tipoDiscrepancia === "CLIENTE_NAO_EXISTE" && (
+                                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
+                                        </svg>
+                                      )}
                                       {item.tipoDiscrepancia ? discrepanciaLabels[item.tipoDiscrepancia] : "Problema"}
                                     </span>
                                   )}
