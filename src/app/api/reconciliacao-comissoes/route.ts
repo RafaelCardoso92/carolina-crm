@@ -251,55 +251,17 @@ export async function POST(request: NextRequest) {
     let totalSistema = 0
     let totalComissaoSistema = 0
 
-    // Aggregate payments by invoice number (numero) - sum all entries with the same invoice
-    // This handles cases where the same invoice appears multiple times (different parcelas/dates)
-    const invoiceAggregates = new Map<string, {
-      entidade: string
-      tipoDoc: string
-      serie: string
-      numero: string
-      parcelas: number[]
-      totalValorLiquido: number
-      totalComissao: number
-      count: number
-      ultimaData: Date | null
-    }>()
+    // One item per PDF line. A line is a payment on one prestação of an invoice that may be from an earlier
+    // month: find the invoice by its number (any month) and the parcela by the prestação number, then check
+    // the commission paid = amount paid × that invoice's commission rate.
+    const cent = (v: number) => Math.round(v * 100) / 100
+    const clientes = new Map<string, Awaited<ReturnType<typeof prisma.cliente.findFirst>>>()
 
     for (const linha of parsed.linhas) {
-      // Key by client + invoice number only (aggregate all parcelas of same invoice)
-      const key = `${linha.entidade}-${linha.numero}`
-
-      if (invoiceAggregates.has(key)) {
-        const existing = invoiceAggregates.get(key)!
-        existing.totalValorLiquido += linha.valorLiquido
-        existing.totalComissao += linha.valorComissao
-        existing.count++
-        if (!existing.parcelas.includes(linha.prestacao)) {
-          existing.parcelas.push(linha.prestacao)
-        }
-        if (linha.data && (!existing.ultimaData || linha.data > existing.ultimaData)) {
-          existing.ultimaData = linha.data
-        }
-      } else {
-        invoiceAggregates.set(key, {
-          entidade: linha.entidade,
-          tipoDoc: linha.tipoDoc,
-          serie: linha.serie,
-          numero: linha.numero,
-          parcelas: [linha.prestacao],
-          totalValorLiquido: linha.valorLiquido,
-          totalComissao: linha.valorComissao,
-          count: 1,
-          ultimaData: linha.data
-        })
+      if (!clientes.has(linha.entidade)) {
+        clientes.set(linha.entidade, await prisma.cliente.findFirst({ where: { codigo: linha.entidade, userId } }))
       }
-    }
-
-    // Process each aggregated invoice
-    for (const [, invoiceData] of invoiceAggregates) {
-      const cliente = await prisma.cliente.findFirst({
-        where: { codigo: invoiceData.entidade, userId }
-      })
+      const cliente = clientes.get(linha.entidade)
 
       let corresponde = false
       let tipoDiscrepancia: string | null = null
@@ -308,98 +270,93 @@ export async function POST(request: NextRequest) {
       let valorSistema: number | null = null
       let comissaoSistema: number | null = null
       let cobrancaId: string | null = null
+      let parcelaId: string | null = null
+      let notas: string | null = null
 
-      // Round PDF values (summed from all entries with same invoice number)
-      const valorLiquidoPdf = Math.round(invoiceData.totalValorLiquido * 100) / 100
-      const valorComissaoPdf = Math.round(invoiceData.totalComissao * 100) / 100
-
-      // Calculate date range for the selected month
-      const startOfMonth = new Date(ano, mes - 1, 1)
-      const endOfMonth = new Date(ano, mes, 0, 23, 59, 59, 999)
+      const valorLiquidoPdf = cent(linha.valorLiquido)
+      const valorComissaoPdf = cent(linha.valorComissao)
 
       if (!cliente) {
         tipoDiscrepancia = "CLIENTE_NAO_EXISTE"
-        itensComProblema++
       } else {
-        // Find cobranca that was PAID in the selected month
-        const cobranca = await prisma.cobranca.findFirst({
-          where: {
-            clienteId: cliente.id,
-            fatura: invoiceData.numero,
-            pago: true,
-            dataPago: {
-              gte: startOfMonth,
-              lte: endOfMonth
-            }
-          },
+        const cobrancas = await prisma.cobranca.findMany({
+          where: { clienteId: cliente.id, fatura: linha.numero },
           include: { parcelas: true }
         })
+        // The same invoice number can exist more than once for a client: take the one with this prestação
+        // whose value is closest to the PDF
+        const candidatos = cobrancas.map(c => {
+          const valor = Number(c.valor) || 0
+          const semIva = Number(c.valorSemIva || c.valor) || 0
+          const parcela = c.parcelas.find(p => p.numero === linha.prestacao) ?? null
+          const semParcelas = c.parcelas.length === 0 && linha.prestacao <= Math.max(1, c.numeroParcelas)
+          const parte = parcela ? (valor > 0 ? Number(parcela.valor) / valor : 0) : semParcelas ? 1 / Math.max(1, c.numeroParcelas) : 0
+          const taxa = semIva > 0 ? Number(c.comissao || 0) / semIva : 0
+          const pago = parcela ? parcela.pago || Number(parcela.valorPago || 0) > 0 : c.pago || Number(c.valorPago || 0) > 0
+          return { c, parcela, temPrestacao: !!parcela || semParcelas, valorPrestacao: cent(semIva * parte), taxa, pago }
+        }).sort((a, b) =>
+          Number(b.temPrestacao) - Number(a.temPrestacao) ||
+          Math.abs(a.valorPrestacao - valorLiquidoPdf) - Math.abs(b.valorPrestacao - valorLiquidoPdf)
+        )
+        const m = candidatos[0]
 
-        if (!cobranca) {
-          // Check if cobranca exists but wasn't paid in this month
-          const cobrancaExists = await prisma.cobranca.findFirst({
-            where: { clienteId: cliente.id, fatura: invoiceData.numero }
-          })
-
-          if (cobrancaExists) {
-            tipoDiscrepancia = "PAGAMENTO_EXTRA_PDF" // Exists but not paid this month
-          } else {
-            tipoDiscrepancia = "COBRANCA_NAO_EXISTE"
-          }
-          itensComProblema++
+        if (!m) {
+          tipoDiscrepancia = "COBRANCA_NAO_EXISTE"
+        } else if (!m.temPrestacao) {
+          cobrancaId = m.c.id
+          tipoDiscrepancia = "PARCELA_NAO_EXISTE"
+          notas = `A fatura tem ${m.c.parcelas.length || m.c.numeroParcelas} prestação(ões) no sistema; o mapa refere a ${linha.prestacao}.ª`
         } else {
-          cobrancaId = cobranca.id
-
-          // Use valorSemIva for comparison (PDF shows values without IVA)
-          const cobrancaValorSemIva = Number(cobranca.valorSemIva || cobranca.valor)
-          const cobrancaComissao = Number(cobranca.comissao || 0)
-
-          // Compare aggregated PDF total against full cobranca value
-          valorSistema = Math.round(cobrancaValorSemIva * 100) / 100
-          comissaoSistema = Math.round(cobrancaComissao * 100) / 100
-
-          totalSistema += valorSistema
+          cobrancaId = m.c.id
+          parcelaId = m.parcela?.id ?? null
+          // A prestação can be paid in several goes (or a cent residue): the commission due is
+          // what was paid × the invoice's commission rate. The prestação value is only informative.
+          valorSistema = m.valorPrestacao
+          comissaoSistema = cent(valorLiquidoPdf * m.taxa)
+          totalSistema += valorLiquidoPdf
           totalComissaoSistema += comissaoSistema
+          diferencaValor = cent(valorLiquidoPdf - valorSistema)
+          diferencaComissao = cent(valorComissaoPdf - comissaoSistema)
+          if (Math.abs(diferencaValor) > 0.05) {
+            notas = `Valor diferente da prestação: a ${linha.prestacao}.ª tem ${valorSistema.toFixed(2).replace(".", ",")} € sem IVA no sistema (pagamento parcial ou acerto)`
+          }
 
-          diferencaValor = Math.round((valorLiquidoPdf - valorSistema) * 100) / 100
-          diferencaComissao = Math.round((valorComissaoPdf - comissaoSistema) * 100) / 100
-
-          // Focus on COMMISSION comparison - this is what matters for reconciliation
-          // Allow small tolerance for rounding differences
-          if (Math.abs(diferencaComissao) <= 0.15) {
+          // Commission is what matters; tolerance for cent rounding
+          if (Math.abs(diferencaComissao) > 0.05) {
+            tipoDiscrepancia = "COMISSAO_DIFERENTE"
+          } else if (!m.pago) {
+            diferencaComissao = 0
+            tipoDiscrepancia = "PAGAMENTO_EXTRA_PDF"
+            notas = "Paga no mapa, mas ainda por marcar como paga no sistema"
+          } else {
             corresponde = true
             diferencaComissao = 0
-            // Keep diferencaValor for informational purposes but don't flag as problem
-            itensCorretos++
-          } else {
-            tipoDiscrepancia = "COMISSAO_DIFERENTE"
-            itensComProblema++
           }
         }
       }
+      if (corresponde) itensCorretos++
+      else itensComProblema++
 
       itensToCreate.push({
-        dataPagamentoPdf: invoiceData.ultimaData,
-        codigoClientePdf: invoiceData.entidade,
+        dataPagamentoPdf: linha.data,
+        codigoClientePdf: linha.entidade,
         nomeClientePdf: cliente?.nome || null,
-        tipoDocPdf: invoiceData.tipoDoc,
-        seriePdf: invoiceData.serie,
-        numeroPdf: invoiceData.numero,
-        parcelaPdf: invoiceData.parcelas.length > 0 ? invoiceData.parcelas[0] : 1,
-        valorLiquidoPdf: valorLiquidoPdf,
-        valorComissaoPdf: valorComissaoPdf,
+        tipoDocPdf: linha.tipoDoc,
+        seriePdf: linha.serie,
+        numeroPdf: linha.numero,
+        parcelaPdf: linha.prestacao,
+        valorLiquidoPdf,
+        valorComissaoPdf,
         clienteId: cliente?.id || null,
         cobrancaId,
-        parcelaId: null,
+        parcelaId,
         valorSistema,
         comissaoSistema,
         corresponde,
         tipoDiscrepancia,
         diferencaValor,
         diferencaComissao,
-        notas: invoiceData.count > 1
-          ? `Agregado de ${invoiceData.count} pagamentos (parcelas: ${invoiceData.parcelas.sort((a, b) => a - b).join(", ")})`
-          : null
+        notas
       })
     }
     

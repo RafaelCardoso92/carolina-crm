@@ -40,10 +40,11 @@ function parseMapaPdfText(text: string): ParsedMapaPdf {
     dataFim = new Date(endYear, endMonth - 1, endDay)
   }
 
-  // Parse vendedor line "104 Carolina Cardoso"
-  const vendedorMatch = text.match(/^104\s+(.+?)(?:\s+[\d\s,.]+){3}$/m)
-  if (vendedorMatch) {
-    vendedor = vendedorMatch[1].trim()
+  // Vendedor line "104   Carolina Cardoso      11 097,17   -1 629,21   9 467,96": name = text before the first wide gap.
+  // No regex over the whole text here: the old one backtracked forever on a commissions PDF and froze the server.
+  const vendedorLinha = lines.find(l => /^104\s/.test(l))
+  if (vendedorLinha) {
+    vendedor = vendedorLinha.replace(/^104\s+/, "").split(/\s{2,}/)[0].trim()
   }
 
   // Parse total line - look for TOTAL VENDEDORES followed by 3 numbers
@@ -239,11 +240,19 @@ export async function POST(request: NextRequest) {
     // Extract text from PDF using pdftotext command
     const { stdout: text } = await execAsync(`pdftotext -layout "${fullPath}" -`)
 
+    // The commissions map belongs on the Comissões page; this page reads the MAPA 104 sales report
+    if (/comiss[oõ]es/i.test(text) && !/VENDAS POR VENDEDOR/i.test(text)) {
+      return NextResponse.json<ReconciliacaoResponse>(
+        { success: false, error: "Este PDF é o mapa de comissões, não o MAPA 104 de vendas. Carregue-o em Comissões → Novo Mapa." },
+        { status: 400 }
+      )
+    }
+
     const parsed = parseMapaPdfText(text)
 
     // Get system sales for this month
     const vendasSistema = await prisma.venda.findMany({
-      where: { mes, ano },
+      where: { mes, ano, cliente: { userId } }, // only this seller's sales: the MAPA 104 is per seller
       include: {
         cliente: true,
         objetivoVario: true,
@@ -310,8 +319,8 @@ export async function POST(request: NextRequest) {
       const clienteSistema = vendasByClientCode.get(clientePdf.codigo)
 
       // Find client by code
-      const cliente = await prisma.cliente.findUnique({
-        where: { codigo: clientePdf.codigo }
+      const cliente = await prisma.cliente.findFirst({
+        where: { codigo: clientePdf.codigo, userId }
       })
 
       let corresponde = false
