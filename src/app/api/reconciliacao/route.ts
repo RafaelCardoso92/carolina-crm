@@ -7,6 +7,7 @@ import { join } from "path"
 import { randomUUID } from "crypto"
 import { exec } from "child_process"
 import { promisify } from "util"
+import { compararVendas, contarItens } from "@/lib/reconciliacao-vendas"
 import type {
   ReconciliacaoResponse,
   ReconciliacaoListResponse,
@@ -250,158 +251,10 @@ export async function POST(request: NextRequest) {
 
     const parsed = parseMapaPdfText(text)
 
-    // Get system sales for this month
-    const vendasSistema = await prisma.venda.findMany({
-      where: { mes, ano, cliente: { userId } }, // only this seller's sales: the MAPA 104 is per seller
-      include: {
-        cliente: true,
-        objetivoVario: true,
-        devolucoes: {
-          select: {
-            totalDevolvido: true,
-            totalSubstituido: true
-          }
-        }
-      }
-    })
-
-    // Group sales by client code and sum totals
-    // A client can have multiple sales in a month
-    type ClientSalesData = {
-      clienteId: string
-      clienteNome: string
-      vendas: typeof vendasSistema
-      totalVendas: number          // Regular sales value (excluding objetivos varios)
-      totalObjetivosVarios: number // Value from objetivos varios only
-      totalLiquido: number         // Total (vendas + objetivos varios)
-    }
-    const vendasByClientCode: Map<string, ClientSalesData> = new Map()
-    let totalSistema = 0
-
-    for (const venda of vendasSistema) {
-      const devolvido = venda.devolucoes.reduce((sum, d) => sum + Number(d.totalDevolvido), 0)
-      const substituido = venda.devolucoes.reduce((sum, d) => sum + Number(d.totalSubstituido), 0)
-      const vendaLiquido = Number(venda.total) - devolvido + substituido
-      const objetivoVarioValor = Number(venda.objetivoVarioValor || 0)
-
-      // The PDF includes objetivo vario values in the total
-      const totalComObjetivo = vendaLiquido + objetivoVarioValor
-      totalSistema += totalComObjetivo
-
-      if (venda.cliente.codigo) {
-        const existing = vendasByClientCode.get(venda.cliente.codigo)
-        if (existing) {
-          // Add to existing client totals
-          existing.vendas.push(venda)
-          existing.totalVendas += vendaLiquido
-          existing.totalObjetivosVarios += objetivoVarioValor
-          existing.totalLiquido += totalComObjetivo
-        } else {
-          // First sale for this client
-          vendasByClientCode.set(venda.cliente.codigo, {
-            clienteId: venda.cliente.id,
-            clienteNome: venda.cliente.nome,
-            vendas: [venda],
-            totalVendas: vendaLiquido,
-            totalObjetivosVarios: objetivoVarioValor,
-            totalLiquido: totalComObjetivo
-          })
-        }
-      }
-    }
-
-    // Create reconciliation items
-    const itensToCreate = []
-    let itensCorretos = 0
-    let itensComProblema = 0
-
-    for (const clientePdf of parsed.clientes) {
-      const clienteSistema = vendasByClientCode.get(clientePdf.codigo)
-
-      // Find client by code
-      const cliente = await prisma.cliente.findFirst({
-        where: { codigo: clientePdf.codigo, userId }
-      })
-
-      let corresponde = false
-      let tipoDiscrepancia: "VALOR_DIFERENTE" | "CLIENTE_NAO_EXISTE" | "VENDA_NAO_EXISTE" | "OBJETIVO_VARIO" | null = null
-      let diferencaValor: number | null = null
-      let valorSistema: number | null = null
-
-      if (!cliente) {
-        // Client doesn't exist in system
-        tipoDiscrepancia = "CLIENTE_NAO_EXISTE"
-        itensComProblema++
-      } else if (!clienteSistema) {
-        // Client exists but no sale recorded
-        tipoDiscrepancia = "VENDA_NAO_EXISTE"
-        itensComProblema++
-      } else {
-        // Compare values (system total already includes objetivo vario)
-        valorSistema = clienteSistema.totalLiquido
-        diferencaValor = clientePdf.valorLiquido - valorSistema
-
-        // Allow 1 cent tolerance for rounding
-        if (Math.abs(diferencaValor) <= 0.01) {
-          corresponde = true
-          diferencaValor = 0
-          itensCorretos++
-        } else {
-          tipoDiscrepancia = "VALOR_DIFERENTE"
-          itensComProblema++
-        }
-      }
-
-      // Use first venda ID for reference (there may be multiple)
-      const primeiraVendaId = clienteSistema?.vendas[0]?.id || null
-
-      itensToCreate.push({
-        codigoClientePdf: clientePdf.codigo,
-        nomeClientePdf: clientePdf.nome,
-        valorBrutoPdf: clientePdf.valorBruto,
-        descontoPdf: clientePdf.desconto,
-        valorLiquidoPdf: clientePdf.valorLiquido,
-        clienteId: cliente?.id || null,
-        vendaId: primeiraVendaId,
-        valorSistema,
-        valorVendas: clienteSistema?.totalVendas || null,
-        valorObjetivosVarios: clienteSistema?.totalObjetivosVarios || null,
-        corresponde,
-        tipoDiscrepancia,
-        diferencaValor
-      })
-
-      // Remove from map to track extras
-      if (clienteSistema) {
-        vendasByClientCode.delete(clientePdf.codigo)
-      }
-    }
-
-    // Add sales in system but not in PDF (VENDA_EXTRA)
-    for (const [codigo, clienteData] of vendasByClientCode) {
-      itensToCreate.push({
-        codigoClientePdf: codigo,
-        nomeClientePdf: clienteData.clienteNome,
-        valorBrutoPdf: 0,
-        descontoPdf: 0,
-        valorLiquidoPdf: 0,
-        clienteId: clienteData.clienteId,
-        vendaId: clienteData.vendas[0]?.id || null,
-        valorSistema: clienteData.totalLiquido,
-        valorVendas: clienteData.totalVendas,
-        valorObjetivosVarios: clienteData.totalObjetivosVarios,
-        corresponde: false,
-        tipoDiscrepancia: "VENDA_EXTRA" as const,
-        diferencaValor: -clienteData.totalLiquido
-      })
-      itensComProblema++
-    }
-
-    // Calculate overall difference
+    // Compare with this seller's sales (shared with Reverificar)
+    const { itens: itensToCreate, totalSistema } = await compararVendas(userId, mes, ano, parsed.clientes)
     const diferenca = parsed.totalLiquido - totalSistema
-
-    // Determine initial state
-    const estado = itensComProblema > 0 ? "COM_PROBLEMAS" : "APROVADA"
+    const { totalItens, itensCorretos, itensComProblema, estado } = contarItens(itensToCreate)
 
     // Check for existing reconciliation for this user/month/year
     const existing = await prisma.reconciliacaoMensal.findUnique({
@@ -426,7 +279,7 @@ export async function POST(request: NextRequest) {
         totalLiquidoPdf: parsed.totalLiquido,
         totalSistema,
         diferenca,
-        totalItens: parsed.clientes.length,
+        totalItens,
         itensCorretos,
         itensComProblema,
         estado,

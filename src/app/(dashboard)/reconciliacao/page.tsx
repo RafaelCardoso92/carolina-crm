@@ -1,7 +1,7 @@
 import { prisma } from "@/lib/prisma"
 import { auth } from "@/lib/auth"
 import { redirect } from "next/navigation"
-import { isAdminOrHigher } from "@/lib/permissions"
+import { getEffectiveUserId } from "@/lib/permissions"
 import ReconciliacaoView from "./ReconciliacaoView"
 
 export const dynamic = "force-dynamic"
@@ -21,8 +21,9 @@ export default async function ReconciliacaoPage() {
   const now = new Date()
   const currentYear = now.getFullYear()
 
-  // Fetch all reconciliations (all users)
+  // Only this seller's reconciliations (same as the API, which every refresh uses)
   const reconciliacoes = await prisma.reconciliacaoMensal.findMany({
+    where: { userId: getEffectiveUserId(session) },
     include: {
       itens: {
         include: {

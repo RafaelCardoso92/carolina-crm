@@ -32,6 +32,14 @@ const discrepanciaLabels: Record<TipoDiscrepancia, string> = {
   VENDA_EXTRA: "Venda extra no sistema"
 }
 
+// One colour per problem; a missing client is the most serious (solid red)
+const discrepanciaCores: Record<TipoDiscrepancia, string> = {
+  CLIENTE_NAO_EXISTE: "bg-red-600 text-white font-bold",
+  VENDA_NAO_EXISTE: "bg-orange-100 text-orange-800",
+  VALOR_DIFERENTE: "bg-yellow-100 text-yellow-800",
+  VENDA_EXTRA: "bg-indigo-100 text-indigo-800"
+}
+
 export default function ReconciliacaoView({ reconciliacoes: initialReconciliacoes, meses, anosDisponiveis }: Props) {
   const router = useRouter()
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -46,6 +54,7 @@ export default function ReconciliacaoView({ reconciliacoes: initialReconciliacoe
   const [uploadAno, setUploadAno] = useState(new Date().getFullYear())
 
   const [expandedId, setExpandedId] = useState<string | null>(null)
+  const [reverificando, setReverificando] = useState<string | null>(null)
   const [filterProblemas, setFilterProblemas] = useState(false)
 
   // Sync local state when props change
@@ -169,6 +178,35 @@ export default function ReconciliacaoView({ reconciliacoes: initialReconciliacoe
       }
     } catch (err) {
       console.error("Error updating item:", err)
+    }
+  }
+
+  // Compare the map again with the sales in the system now (after fixing sales, clients, returns).
+  // Runs on its own when a reconciliation is opened; the button shows the result.
+  async function handleReverificar(reconciliacaoId: string, mostrarResultado: boolean) {
+    setReverificando(reconciliacaoId)
+    try {
+      const res = await fetch(`/api/reconciliacao/${reconciliacaoId}/reverificar`, { method: "POST" })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        if (mostrarResultado) Swal.fire({ icon: "error", title: "Erro", text: data.error || "Erro ao reverificar", confirmButtonColor: "#b8860b" })
+        return
+      }
+      await refetchReconciliacoes()
+      if (mostrarResultado) {
+        Swal.fire({
+          icon: "success",
+          title: "Reverificado",
+          text: data.corrigidos > 0
+            ? `${data.corrigidos} de ${data.verificados} problemas já conferem.`
+            : `Nenhum dos ${data.verificados} problemas mudou.`,
+          confirmButtonColor: "#b8860b"
+        })
+      }
+    } catch (err) {
+      console.error("Error re-checking:", err)
+    } finally {
+      setReverificando(null)
     }
   }
 
@@ -317,7 +355,10 @@ export default function ReconciliacaoView({ reconciliacoes: initialReconciliacoe
                 {/* Header */}
                 <div
                   className="p-4 md:p-6 cursor-pointer hover:bg-secondary/50 transition"
-                  onClick={() => setExpandedId(isExpanded ? null : rec.id)}
+                  onClick={() => {
+                    setExpandedId(isExpanded ? null : rec.id)
+                    if (!isExpanded && rec.itensComProblema > 0) handleReverificar(rec.id, false)
+                  }}
                 >
                   <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                     <div className="flex items-center gap-4">
@@ -390,12 +431,25 @@ export default function ReconciliacaoView({ reconciliacoes: initialReconciliacoe
                         />
                         <span className="text-sm font-medium text-foreground">Mostrar apenas problemas</span>
                       </label>
-                      <button
-                        onClick={(e) => { e.stopPropagation(); handleDelete(rec.id, rec.mes, rec.ano); }}
-                        className="px-3 py-1.5 text-sm text-red-600 border border-red-300 rounded-lg hover:bg-red-50 dark:hover:bg-red-900/20 transition"
-                      >
-                        Eliminar reconciliação
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={(e) => { e.stopPropagation(); handleReverificar(rec.id, true) }}
+                          disabled={reverificando === rec.id}
+                          className="px-3 py-1.5 text-sm text-primary border border-primary/40 rounded-lg hover:bg-primary/10 transition flex items-center gap-2 disabled:opacity-60"
+                          title="Voltar a comparar com as vendas que estão agora no sistema"
+                        >
+                          <svg className={`w-4 h-4 ${reverificando === rec.id ? "animate-spin motion-reduce:animate-none" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                          </svg>
+                          {reverificando === rec.id ? "A reverificar…" : "Reverificar"}
+                        </button>
+                        <button
+                          onClick={(e) => { e.stopPropagation(); handleDelete(rec.id, rec.mes, rec.ano); }}
+                          className="px-3 py-1.5 text-sm text-red-600 border border-red-300 rounded-lg hover:bg-red-50 dark:hover:bg-red-900/20 transition"
+                        >
+                          Eliminar reconciliação
+                        </button>
+                      </div>
                     </div>
 
                     {/* Items table */}
@@ -419,6 +473,8 @@ export default function ReconciliacaoView({ reconciliacoes: initialReconciliacoe
                               className={
                                 item.corresponde || item.resolvido
                                   ? "bg-green-50/50 dark:bg-green-900/5"
+                                  : item.tipoDiscrepancia === "CLIENTE_NAO_EXISTE"
+                                  ? "bg-red-500/15"
                                   : "bg-red-50/50 dark:bg-red-900/5"
                               }
                             >
@@ -438,10 +494,12 @@ export default function ReconciliacaoView({ reconciliacoes: initialReconciliacoe
                                     Resolvido
                                   </span>
                                 ) : (
-                                  <span className="inline-flex items-center gap-1 text-red-600">
-                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                                    </svg>
+                                  <span className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs font-semibold ${item.tipoDiscrepancia ? discrepanciaCores[item.tipoDiscrepancia] : "bg-red-100 text-red-700"}`}>
+                                    {item.tipoDiscrepancia === "CLIENTE_NAO_EXISTE" && (
+                                      <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                                      </svg>
+                                    )}
                                     {item.tipoDiscrepancia ? discrepanciaLabels[item.tipoDiscrepancia] : "Erro"}
                                   </span>
                                 )}
@@ -487,12 +545,24 @@ export default function ReconciliacaoView({ reconciliacoes: initialReconciliacoe
                               </td>
                               <td className="px-4 py-3 text-center">
                                 {!item.corresponde && !item.resolvido ? (
-                                  <button
-                                    onClick={() => handleResolveWithNote(rec.id, item)}
-                                    className="px-3 py-1 text-xs bg-primary text-white rounded hover:bg-primary-hover transition"
-                                  >
-                                    Resolver
-                                  </button>
+                                  <div className="flex items-center justify-center gap-1">
+                                    {/* A difference of a few cents is a rounding adjustment: settle it in one click */}
+                                    {item.tipoDiscrepancia === "VALOR_DIFERENTE" && Math.abs(Number(item.diferencaValor)) <= 0.05 && (
+                                      <button
+                                        onClick={() => handleItemResolve(rec.id, item.id, true, "Ajuste de cêntimos")}
+                                        className="px-3 py-1 text-xs bg-green-100 text-green-800 rounded hover:bg-green-200 transition font-semibold"
+                                        title="Marcar como ajuste de cêntimos (resolvido)"
+                                      >
+                                        Ajuste
+                                      </button>
+                                    )}
+                                    <button
+                                      onClick={() => handleResolveWithNote(rec.id, item)}
+                                      className="px-3 py-1 text-xs bg-primary text-white rounded hover:bg-primary-hover transition"
+                                    >
+                                      Resolver
+                                    </button>
+                                  </div>
                                 ) : item.resolvido ? (
                                   <button
                                     onClick={() => handleItemResolve(rec.id, item.id, false)}
