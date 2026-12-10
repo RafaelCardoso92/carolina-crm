@@ -123,6 +123,7 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
   const [uploadMes, setUploadMes] = useState(new Date().getMonth() + 1)
   const [uploadAno, setUploadAno] = useState(new Date().getFullYear())
   const [expandedId, setExpandedId] = useState<string | null>(null)
+  const [reverificando, setReverificando] = useState<string | null>(null)
   const [filterProblemas, setFilterProblemas] = useState(false)
   const [filterTipoDoc, setFilterTipoDoc] = useState<"all" | "FATURA" | "CI">("all")
   const [editingItem, setEditingItem] = useState<{ reconciliacaoId: string; item: ItemReconciliacaoComissao } | null>(null)
@@ -294,6 +295,35 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
       else await erroDoServidor(res, "Erro ao atualizar item")
     } catch (err) {
       console.error("Error updating item:", err)
+    }
+  }
+
+  // Check the open items again against what is in the system now (after fixing payments, clients,
+  // invoices). Runs on its own when a reconciliation is opened; the button shows the result.
+  async function handleReverificar(reconciliacaoId: string, mostrarResultado: boolean) {
+    setReverificando(reconciliacaoId)
+    try {
+      const res = await fetch(`/api/reconciliacao-comissoes/${reconciliacaoId}/reverificar`, { method: "POST" })
+      if (!res.ok) {
+        if (mostrarResultado) await erroDoServidor(res, "Erro ao reverificar")
+        return
+      }
+      const data = await res.json()
+      await refetchReconciliacoes()
+      if (mostrarResultado) {
+        Swal.fire({
+          icon: "success",
+          title: "Reverificado",
+          text: data.corrigidos > 0
+            ? `${data.corrigidos} de ${data.verificados} problemas já conferem.`
+            : `Nenhum dos ${data.verificados} problemas mudou.`,
+          confirmButtonColor: "#b8860b"
+        })
+      }
+    } catch (err) {
+      console.error("Error re-checking:", err)
+    } finally {
+      setReverificando(null)
     }
   }
 
@@ -957,7 +987,10 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
                 {/* Header */}
                 <div
                   className="p-4 md:p-6 cursor-pointer hover:bg-secondary/50 transition"
-                  onClick={() => setExpandedId(isExpanded ? null : rec.id)}
+                  onClick={() => {
+                    setExpandedId(isExpanded ? null : rec.id)
+                    if (!isExpanded && rec.itensComProblema > 0) handleReverificar(rec.id, false)
+                  }}
                 >
                   <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                     <div className="flex items-center gap-4">
@@ -1065,8 +1098,8 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
                         <div className="text-sm">
                           <p className="font-semibold text-blue-800 dark:text-blue-200">Reconciliação de Comissões - {meses[rec.mes]} {rec.ano}</p>
                           <p className="text-blue-700 dark:text-blue-300 mt-1">
-                            Comparamos a <span className="font-bold text-blue-600">comissão do PDF</span> com a <span className="font-bold text-green-600">comissão no sistema</span> para cada fatura paga neste mês.
-                            Faturas duplicadas no PDF são agregadas automaticamente.
+                            Cada pagamento do mapa é comparado com a fatura (de qualquer mês) e a prestação no sistema: a <span className="font-bold text-blue-600">comissão do PDF</span> deve ser o valor pago × a taxa da fatura (<span className="font-bold text-green-600">comissão no sistema</span>).
+                            Depois de corrigir dados no sistema, carregue em Reverificar (também acontece ao abrir).
                           </p>
                         </div>
                       </div>
@@ -1129,6 +1162,18 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
                         </label>
 
                         <div className="flex-1" />
+
+                        <button
+                          onClick={(e) => { e.stopPropagation(); handleReverificar(rec.id, true) }}
+                          disabled={reverificando === rec.id}
+                          className="px-4 py-2 text-sm text-primary hover:bg-primary/10 rounded-lg transition flex items-center gap-2 disabled:opacity-60"
+                          title="Voltar a comparar os problemas com o que está agora no sistema"
+                        >
+                          <svg className={`w-4 h-4 ${reverificando === rec.id ? "animate-spin motion-reduce:animate-none" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                          </svg>
+                          {reverificando === rec.id ? "A reverificar…" : "Reverificar"}
+                        </button>
 
                         <button
                           onClick={(e) => { e.stopPropagation(); handleDelete(rec.id, rec.mes, rec.ano) }}
@@ -1291,6 +1336,16 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
                                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
                                     </svg>
                                   </button>
+                                  {/* Payments of a few cents are rounding adjustments: settle them in one click */}
+                                  {!item.corresponde && !item.resolvido && Math.abs(Number(item.valorLiquidoPdf)) <= 0.05 && (
+                                    <button
+                                      onClick={() => handleItemResolve(rec.id, item.id, true, "Ajuste de cêntimos")}
+                                      className="px-2 py-1 text-xs bg-green-100 text-green-800 rounded-lg hover:bg-green-200 transition font-semibold"
+                                      title="Marcar como ajuste de cêntimos (resolvido)"
+                                    >
+                                      Ajuste
+                                    </button>
+                                  )}
                                   {!item.corresponde && !item.resolvido && item.tipoDiscrepancia !== "PAGAMENTO_EXTRA_PDF" && item.tipoDiscrepancia !== "COBRANCA_NAO_EXISTE" && (
                                     <button
                                       onClick={() => handleResolveWithNote(rec.id, item)}

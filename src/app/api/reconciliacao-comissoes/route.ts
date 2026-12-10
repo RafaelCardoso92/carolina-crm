@@ -7,6 +7,8 @@ import { join } from "path"
 import { randomUUID } from "crypto"
 import { exec } from "child_process"
 import { promisify } from "util"
+import type { Cliente } from "@prisma/client"
+import { verificarLinha, comNumeros } from "@/lib/reconciliacao-comissoes"
 import type {
   ComissoesReconciliacaoResponse,
   ComissoesReconciliacaoListResponse,
@@ -143,7 +145,7 @@ export async function GET(request: NextRequest) {
       orderBy: [{ ano: "desc" }, { mes: "desc" }]
     })
     
-    return NextResponse.json({ success: true, reconciliacoes })
+    return NextResponse.json({ success: true, reconciliacoes: comNumeros(reconciliacoes) })
   } catch (error) {
     console.error("Error fetching reconciliacoes comissoes:", error)
     return NextResponse.json<ComissoesReconciliacaoListResponse>(
@@ -251,112 +253,36 @@ export async function POST(request: NextRequest) {
     let totalSistema = 0
     let totalComissaoSistema = 0
 
-    // One item per PDF line. A line is a payment on one prestação of an invoice that may be from an earlier
-    // month: find the invoice by its number (any month) and the parcela by the prestação number, then check
-    // the commission paid = amount paid × that invoice's commission rate.
-    const cent = (v: number) => Math.round(v * 100) / 100
-    const clientes = new Map<string, Awaited<ReturnType<typeof prisma.cliente.findFirst>>>()
-
+    // One item per PDF line, checked by the shared rule (also used by "Reverificar")
+    const clientes = new Map<string, Cliente | null>()
     for (const linha of parsed.linhas) {
-      if (!clientes.has(linha.entidade)) {
-        clientes.set(linha.entidade, await prisma.cliente.findFirst({ where: { codigo: linha.entidade, userId } }))
-      }
-      const cliente = clientes.get(linha.entidade)
-
-      let corresponde = false
-      let tipoDiscrepancia: string | null = null
-      let diferencaValor: number | null = null
-      let diferencaComissao: number | null = null
-      let valorSistema: number | null = null
-      let comissaoSistema: number | null = null
-      let cobrancaId: string | null = null
-      let parcelaId: string | null = null
-      let notas: string | null = null
-
-      const valorLiquidoPdf = cent(linha.valorLiquido)
-      const valorComissaoPdf = cent(linha.valorComissao)
-
-      if (!cliente) {
-        tipoDiscrepancia = "CLIENTE_NAO_EXISTE"
-      } else {
-        const cobrancas = await prisma.cobranca.findMany({
-          where: { clienteId: cliente.id, fatura: linha.numero },
-          include: { parcelas: true }
-        })
-        // The same invoice number can exist more than once for a client: take the one with this prestação
-        // whose value is closest to the PDF
-        const candidatos = cobrancas.map(c => {
-          const valor = Number(c.valor) || 0
-          const semIva = Number(c.valorSemIva || c.valor) || 0
-          const parcela = c.parcelas.find(p => p.numero === linha.prestacao) ?? null
-          const semParcelas = c.parcelas.length === 0 && linha.prestacao <= Math.max(1, c.numeroParcelas)
-          const parte = parcela ? (valor > 0 ? Number(parcela.valor) / valor : 0) : semParcelas ? 1 / Math.max(1, c.numeroParcelas) : 0
-          const taxa = semIva > 0 ? Number(c.comissao || 0) / semIva : 0
-          const pago = parcela ? parcela.pago || Number(parcela.valorPago || 0) > 0 : c.pago || Number(c.valorPago || 0) > 0
-          return { c, parcela, temPrestacao: !!parcela || semParcelas, valorPrestacao: cent(semIva * parte), taxa, pago }
-        }).sort((a, b) =>
-          Number(b.temPrestacao) - Number(a.temPrestacao) ||
-          Math.abs(a.valorPrestacao - valorLiquidoPdf) - Math.abs(b.valorPrestacao - valorLiquidoPdf)
-        )
-        const m = candidatos[0]
-
-        if (!m) {
-          tipoDiscrepancia = "COBRANCA_NAO_EXISTE"
-        } else if (!m.temPrestacao) {
-          cobrancaId = m.c.id
-          tipoDiscrepancia = "PARCELA_NAO_EXISTE"
-          notas = `A fatura tem ${m.c.parcelas.length || m.c.numeroParcelas} prestação(ões) no sistema; o mapa refere a ${linha.prestacao}.ª`
-        } else {
-          cobrancaId = m.c.id
-          parcelaId = m.parcela?.id ?? null
-          // A prestação can be paid in several goes (or a cent residue): the commission due is
-          // what was paid × the invoice's commission rate. The prestação value is only informative.
-          valorSistema = m.valorPrestacao
-          comissaoSistema = cent(valorLiquidoPdf * m.taxa)
-          totalSistema += valorLiquidoPdf
-          totalComissaoSistema += comissaoSistema
-          diferencaValor = cent(valorLiquidoPdf - valorSistema)
-          diferencaComissao = cent(valorComissaoPdf - comissaoSistema)
-          if (Math.abs(diferencaValor) > 0.05) {
-            notas = `Valor diferente da prestação: a ${linha.prestacao}.ª tem ${valorSistema.toFixed(2).replace(".", ",")} € sem IVA no sistema (pagamento parcial ou acerto)`
-          }
-
-          // Commission is what matters; tolerance for cent rounding
-          if (Math.abs(diferencaComissao) > 0.05) {
-            tipoDiscrepancia = "COMISSAO_DIFERENTE"
-          } else if (!m.pago) {
-            diferencaComissao = 0
-            tipoDiscrepancia = "PAGAMENTO_EXTRA_PDF"
-            notas = "Paga no mapa, mas ainda por marcar como paga no sistema"
-          } else {
-            corresponde = true
-            diferencaComissao = 0
-          }
-        }
-      }
-      if (corresponde) itensCorretos++
+      const v = await verificarLinha(linha, userId, clientes)
+      if (v.corresponde) itensCorretos++
       else itensComProblema++
-
+      if (v.comissaoSistema !== null) {
+        totalSistema += linha.valorLiquido
+        totalComissaoSistema += v.comissaoSistema
+      }
       itensToCreate.push({
         dataPagamentoPdf: linha.data,
         codigoClientePdf: linha.entidade,
-        nomeClientePdf: cliente?.nome || null,
+        nomeClientePdf: v.cliente?.nome || null,
         tipoDocPdf: linha.tipoDoc,
         seriePdf: linha.serie,
         numeroPdf: linha.numero,
         parcelaPdf: linha.prestacao,
-        valorLiquidoPdf,
-        valorComissaoPdf,
-        clienteId: cliente?.id || null,
-        cobrancaId,
-        parcelaId,
-        valorSistema,
-        comissaoSistema,
-        corresponde,
-        tipoDiscrepancia,
-        diferencaValor,
-        diferencaComissao,
-        notas
+        valorLiquidoPdf: Math.round(linha.valorLiquido * 100) / 100,
+        valorComissaoPdf: Math.round(linha.valorComissao * 100) / 100,
+        clienteId: v.cliente?.id || null,
+        cobrancaId: v.cobrancaId,
+        parcelaId: v.parcelaId,
+        valorSistema: v.valorSistema,
+        comissaoSistema: v.comissaoSistema,
+        corresponde: v.corresponde,
+        tipoDiscrepancia: v.tipoDiscrepancia,
+        diferencaValor: v.diferencaValor,
+        diferencaComissao: v.diferencaComissao,
+        notas: v.notas
       })
     }
     
