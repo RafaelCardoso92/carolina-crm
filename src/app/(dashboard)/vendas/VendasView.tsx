@@ -101,6 +101,7 @@ type Venda = {
     notas: string | null
     dataRegisto: string
     aplicadoACredito?: boolean
+    cobrancaId?: string | null
     cobranca?: {
       id: string
       fatura: string | null
@@ -117,6 +118,8 @@ type Venda = {
     estado: string
     numeroParcelas: number
     creditoAplicado: number | null
+    valorSemIva?: number | null
+    dataEmissao?: string | Date | null
   } | null
 }
 
@@ -1103,6 +1106,7 @@ export default function VendasView({ vendas: initialVendas, clientes, produtos, 
                         {venda.cliente.codigo && (
                           <span className="text-muted-foreground text-sm">({venda.cliente.codigo})</span>
                         )}
+                        <CobrancaDaVenda venda={venda} />
                         {hasDevolucoes && (
                           <span className="ml-2 px-1.5 py-0.5 text-xs font-medium bg-warning/10 text-warning rounded">
                             {venda.devolucoes!.length} dev.
@@ -1360,6 +1364,7 @@ export default function VendasView({ vendas: initialVendas, clientes, produtos, 
                     {venda.cliente.codigo && (
                       <p className="text-sm text-muted-foreground">Cod: {venda.cliente.codigo}</p>
                     )}
+                    <CobrancaDaVenda venda={venda} />
                   </div>
                   <div className="text-right flex-shrink-0">
                     {hasDevolucoes ? (
@@ -2713,6 +2718,32 @@ export default function VendasView({ vendas: initialVendas, clientes, produtos, 
             </form>
           </div>
         </div>
+      )}
+    </div>
+  )
+}
+
+const MESES_CURTOS = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"]
+
+/** Which cobrança this sale went to (invoice + issue month) and a warning when its value no longer matches the sale. */
+function CobrancaDaVenda({ venda }: { venda: Venda }) {
+  const c = venda.cobranca
+  if (!c) return null
+  const emissao = c.dataEmissao ? new Date(c.dataEmissao) : null
+  const esperado = Math.round((Number(venda.total) + Number(venda.objetivoVarioValor || 0)) * 100) / 100
+  // Credit notes legitimately lower the cobrança, so only compare sales without them
+  const temNotaCredito = venda.incidencias?.some(i => i.cobranca || i.cobrancaId)
+  const diferente = c.valorSemIva != null && !temNotaCredito && Math.abs(Number(c.valorSemIva) - esperado) > 0.01
+  return (
+    <div className="text-xs mt-1">
+      <span className="text-muted-foreground">
+        {c.fatura ? `Fatura ${c.fatura}` : "Cobrança sem fatura"}
+        {emissao && ` · emitida ${MESES_CURTOS[emissao.getMonth()]} ${emissao.getFullYear()}`}
+      </span>
+      {diferente && (
+        <Link href="/cobrancas" onClick={(e) => e.stopPropagation()} className="block font-semibold text-red-600 dark:text-red-400 hover:underline">
+          ⚠ Cobrança com {formatCurrency(Number(c.valorSemIva))} € s/IVA, venda {formatCurrency(esperado)} €
+        </Link>
       )}
     </div>
   )

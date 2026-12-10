@@ -47,6 +47,7 @@ type Cobranca = {
     saldoCredito?: number | null
   }
   parcelas: Parcela[]
+  venda?: { mes: number; ano: number } | null
 }
 type Cliente = {
   id: string
@@ -1499,7 +1500,10 @@ export default function CobrancasView({ cobrancas, clientes, ano }: Props) {
               <span className="text-muted-foreground text-sm">({cobranca.cliente.codigo})</span>
             )}
           </td>
-          <td className="px-4 py-4 text-foreground font-medium">{cobranca.fatura || "-"}</td>
+          <td className="px-4 py-4 text-foreground font-medium">
+            {cobranca.fatura || "-"}
+            {cobranca.venda && <div className="text-xs font-normal text-muted-foreground">{vendaDoMes(cobranca.venda)}</div>}
+          </td>
           <td className="px-4 py-4 text-right font-bold text-foreground">
             {formatCurrency(Number(cobranca.valor))} €
           </td>
@@ -1765,6 +1769,7 @@ export default function CobrancasView({ cobrancas, clientes, ano }: Props) {
               {cobranca.cliente.codigo && ` · ${cobranca.cliente.codigo}`}
               {cobranca.tipoDocumento === "CONSUMO_INTERNO" && " · C.I."}
             </p>
+            {cobranca.venda && <p className="text-xs text-muted-foreground">{vendaDoMes(cobranca.venda)}</p>}
           </div>
           <div className="text-right shrink-0">
             <p className="font-bold text-foreground tabular-nums">{formatCurrency(valor)} €</p>
@@ -2899,4 +2904,11 @@ export default function CobrancasView({ cobrancas, clientes, ano }: Props) {
       )}
     </div>
   )
+}
+
+const MESES_VENDA = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
+
+/** Cobranças are grouped by issue date; this says which month's sale the cobrança came from. */
+function vendaDoMes(venda: { mes: number; ano: number }) {
+  return `Venda de ${MESES_VENDA[venda.mes - 1]} ${venda.ano}`
 }

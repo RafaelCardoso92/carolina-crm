@@ -32,6 +32,7 @@ async function getCobrancasData(ano: number | null, userFilter: { userId?: strin
       where: cobrancaWhere,
       include: {
         cliente: true,
+        venda: { select: { mes: true, ano: true } },
         parcelas: {
           orderBy: { numero: "asc" }
         }
