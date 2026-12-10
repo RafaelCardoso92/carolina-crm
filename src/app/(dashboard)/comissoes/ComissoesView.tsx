@@ -135,27 +135,6 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
   })
   const [saving, setSaving] = useState(false)
 
-  // Linking state
-  const [linkingItem, setLinkingItem] = useState<{ reconciliacaoId: string; item: ItemReconciliacaoComissao } | null>(null)
-  const [availableCobrancas, setAvailableCobrancas] = useState<Array<{
-    id: string
-    fatura: string | null
-    valor: number
-    valorSemIva: number | null
-    comissao: number | null
-    dataPago: string | Date | null
-    dataEmissao: string | Date | null
-    cliente: { id: string; nome: string; codigo: string | null } | null
-    parcelas: Array<{ id: string; numero: number; valor: number; dataPago: string | Date | null }>
-    linkedToThisRec: boolean
-    linkedToAny: boolean
-    clientMatch: boolean
-    score: number
-  }>>([])
-  const [loadingCobrancas, setLoadingCobrancas] = useState(false)
-  const [linking, setLinking] = useState(false)
-  const [cobrancaSearch, setCobrancaSearch] = useState("")
-
   // Calculate global totals across all reconciliations
   const globalTotals = reconciliacoes.reduce((acc, rec) => {
     rec.itens.forEach(item => {
@@ -327,6 +306,44 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
     }
   }
 
+  // The map says this prestação was paid but the system still has it open: mark it paid (date of the
+  // map line) through the normal parcela/cobrança routes, then re-check so the line updates.
+  async function handleMarcarPago(reconciliacaoId: string, item: ItemReconciliacaoComissao) {
+    const prestacao = item.parcelaId ? `a ${item.parcelaPdf}.ª prestação da fatura ${item.numeroPdf}` : `a fatura ${item.numeroPdf}`
+    const parcial = item.valorSistema !== null && Math.abs(Number(item.valorLiquidoPdf) - Number(item.valorSistema)) > 0.05
+    const result = await Swal.fire({
+      title: "Marcar como pago?",
+      html: `Marcar ${prestacao} como paga em ${formatDate(item.dataPagamentoPdf)}.` + (parcial
+        ? `<br><br><b>Atenção:</b> o mapa tem ${formatCurrency(Number(item.valorLiquidoPdf))} € e a prestação tem ${formatCurrency(Number(item.valorSistema))} € sem IVA no sistema. A prestação fica toda paga.`
+        : ""),
+      icon: parcial ? "warning" : "question",
+      showCancelButton: true,
+      confirmButtonColor: "#b8860b",
+      cancelButtonColor: "#666666",
+      confirmButtonText: "Sim, marcar pago",
+      cancelButtonText: "Cancelar"
+    })
+    if (!result.isConfirmed) return
+
+    const dataPago = item.dataPagamentoPdf ? new Date(item.dataPagamentoPdf).toISOString() : new Date().toISOString()
+    const res = item.parcelaId
+      ? await fetch(`/api/parcelas/${item.parcelaId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pago: true, dataPago })
+        })
+      : await fetch(`/api/cobrancas/${item.cobrancaId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pago: true, dataPago })
+        })
+    if (!res.ok) {
+      await erroDoServidor(res, "Erro ao marcar como pago")
+      return
+    }
+    await handleReverificar(reconciliacaoId, false)
+  }
+
   async function handleResolveWithNote(reconciliacaoId: string, item: ItemReconciliacaoComissao) {
     const { value: nota } = await Swal.fire({
       title: "Resolver discrepância",
@@ -389,73 +406,6 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
       })
     } finally {
       setSaving(false)
-    }
-  }
-
-  // Open link modal and fetch available cobrancas
-  async function openLinkModal(reconciliacaoId: string, item: ItemReconciliacaoComissao) {
-    setLinkingItem({ reconciliacaoId, item })
-    setLoadingCobrancas(true)
-    setAvailableCobrancas([])
-    setCobrancaSearch("")
-
-    try {
-      const res = await fetch(`/api/reconciliacao-comissoes/${reconciliacaoId}/item/${item.id}/link`)
-      const data = await res.json()
-
-      if (data.success) {
-        setAvailableCobrancas(data.cobrancas || [])
-      } else {
-        throw new Error(data.error || "Erro ao carregar cobranças")
-      }
-    } catch (err) {
-      Swal.fire({
-        icon: "error",
-        title: "Erro",
-        text: err instanceof Error ? err.message : "Erro ao carregar cobranças disponíveis",
-        confirmButtonColor: "#b8860b"
-      })
-      setLinkingItem(null)
-    } finally {
-      setLoadingCobrancas(false)
-    }
-  }
-
-  // Link item to a cobranca
-  async function handleLinkCobranca(cobrancaId: string) {
-    if (!linkingItem) return
-
-    setLinking(true)
-    try {
-      const res = await fetch(`/api/reconciliacao-comissoes/${linkingItem.reconciliacaoId}/item/${linkingItem.item.id}/link`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cobrancaId })
-      })
-
-      const data = await res.json()
-
-      if (data.success) {
-        Swal.fire({
-          icon: "success",
-          title: "Cobrança ligada",
-          text: data.message || "A cobrança foi ligada com sucesso e o número da fatura foi atualizado no sistema.",
-          confirmButtonColor: "#b8860b"
-        })
-        setLinkingItem(null)
-        refetchReconciliacoes()
-      } else {
-        throw new Error(data.error || "Erro ao ligar cobrança")
-      }
-    } catch (err) {
-      Swal.fire({
-        icon: "error",
-        title: "Erro",
-        text: err instanceof Error ? err.message : "Não foi possível ligar a cobrança",
-        confirmButtonColor: "#b8860b"
-      })
-    } finally {
-      setLinking(false)
     }
   }
 
@@ -592,258 +542,6 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
                   Cancelar
                 </button>
               </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Link Modal */}
-      {linkingItem && (
-        <div
-          className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
-          onClick={(e) => { if (e.target === e.currentTarget && !linking) setLinkingItem(null) }}
-        >
-          <div className="bg-card rounded-2xl shadow-2xl w-full max-w-3xl p-6 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between mb-2">
-              <h3 className="text-xl font-bold text-foreground">Ligar a uma Cobrança</h3>
-              <button
-                onClick={() => !linking && setLinkingItem(null)}
-                className="p-2 hover:bg-secondary rounded-lg transition"
-              >
-                <svg className="w-5 h-5 text-muted-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                </svg>
-              </button>
-            </div>
-            <div className="bg-blue-50 dark:bg-blue-950/30 rounded-xl p-4 mb-4">
-              <p className="text-sm text-blue-800 dark:text-blue-200">
-                <strong>Do PDF:</strong> Fatura {linkingItem.item.seriePdf}/{linkingItem.item.numeroPdf} •
-                Cliente {linkingItem.item.codigoClientePdf} •
-                Valor {formatCurrency(linkingItem.item.valorLiquidoPdf)} € •
-                Comissão <span className="font-bold">{formatCurrency(linkingItem.item.valorComissaoPdf)} €</span>
-              </p>
-              <p className="text-xs text-blue-600 dark:text-blue-400 mt-2">
-                Ao ligar, o número da fatura será automaticamente adicionado à cobrança selecionada.
-              </p>
-            </div>
-
-            {loadingCobrancas ? (
-              <div className="flex items-center justify-center py-8">
-                <svg className="w-8 h-8 animate-spin text-primary" fill="none" viewBox="0 0 24 24">
-                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                </svg>
-                <span className="ml-3 text-muted-foreground">A carregar cobranças...</span>
-              </div>
-            ) : availableCobrancas.length === 0 ? (
-              <div className="text-center py-8">
-                <svg className="w-12 h-12 mx-auto text-muted-foreground/50 mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9.172 16.172a4 4 0 015.656 0M9 10h.01M15 10h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                </svg>
-                <p className="text-muted-foreground">Nenhuma cobrança disponível para ligar.</p>
-                <p className="text-sm text-muted-foreground mt-1">Verifique se existem cobranças pagas neste mês.</p>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {/* Search filter */}
-                <div className="relative">
-                  <input
-                    type="text"
-                    placeholder="Pesquisar por cliente ou fatura..."
-                    value={cobrancaSearch}
-                    onChange={(e) => setCobrancaSearch(e.target.value)}
-                    className="w-full px-4 py-2 pl-10 border-2 border-border rounded-xl bg-card text-foreground focus:border-primary focus:outline-none"
-                  />
-                  <svg className="w-5 h-5 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-                  </svg>
-                </div>
-
-                {/* Suggestions section - top 3 matches */}
-                {(() => {
-                  const suggestions = availableCobrancas
-                    .filter(c => !c.linkedToThisRec)
-                    .slice(0, 3)
-                  if (suggestions.length === 0) return null
-
-                  return (
-                    <div className="bg-yellow-50 dark:bg-yellow-950/20 rounded-xl p-4 border-2 border-yellow-200 dark:border-yellow-800">
-                      <div className="flex items-center gap-2 mb-3">
-                        <svg className="w-5 h-5 text-yellow-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z" />
-                        </svg>
-                        <span className="font-bold text-yellow-800 dark:text-yellow-200">Sugestões (cliente + valores mais próximos)</span>
-                      </div>
-                      <div className="space-y-2">
-                        {suggestions.map((cobranca, idx) => {
-                          const comissaoDiff = Number(linkingItem.item.valorComissaoPdf) - Number(cobranca.comissao || 0)
-                          const valorDiff = Number(linkingItem.item.valorLiquidoPdf) - Number(cobranca.valorSemIva || cobranca.valor)
-                          const isMatch = Math.abs(comissaoDiff) <= 0.15
-                          const isClientMatch = cobranca.clientMatch
-                          return (
-                            <div
-                              key={cobranca.id}
-                              className={`border-2 rounded-xl p-3 cursor-pointer transition-all hover:shadow-md ${
-                                isClientMatch && isMatch
-                                  ? "border-green-500 bg-green-100 dark:bg-green-950/40 hover:border-green-600 ring-2 ring-green-500/30"
-                                  : isClientMatch
-                                    ? "border-blue-400 bg-blue-50 dark:bg-blue-950/30 hover:border-blue-500"
-                                    : isMatch
-                                      ? "border-green-400 bg-green-50/50 dark:bg-green-950/20 hover:border-green-500"
-                                      : "border-yellow-300 bg-white dark:bg-card hover:border-yellow-500"
-                              }`}
-                              onClick={() => !linking && handleLinkCobranca(cobranca.id)}
-                            >
-                              <div className="flex items-center justify-between gap-4">
-                                <div className="flex-1 min-w-0">
-                                  <div className="flex items-center gap-2 flex-wrap">
-                                    <span className={`px-2 py-0.5 text-xs font-bold text-white rounded-full ${
-                                      isClientMatch ? "bg-blue-500" : "bg-yellow-500"
-                                    }`}>#{idx + 1}</span>
-                                    <span className="font-bold text-foreground truncate">{cobranca.cliente?.nome || "Sem nome"}</span>
-                                    <span className={`text-xs ${isClientMatch ? "text-blue-600 font-bold" : "text-muted-foreground"}`}>({cobranca.cliente?.codigo})</span>
-                                    {isClientMatch && (
-                                      <span className="px-2 py-0.5 text-xs font-bold bg-blue-500 text-white rounded-full whitespace-nowrap">
-                                        Mesmo cliente!
-                                      </span>
-                                    )}
-                                    {isMatch && (
-                                      <span className="px-2 py-0.5 text-xs font-bold bg-green-500 text-white rounded-full whitespace-nowrap">
-                                        Comissão confere!
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="flex items-center gap-3 text-xs text-muted-foreground mt-1">
-                                    <span>Fatura: {cobranca.fatura || <em className="text-orange-600">Sem nº</em>}</span>
-                                    <span>Pago: {formatDate(cobranca.dataPago)}</span>
-                                  </div>
-                                </div>
-                                <div className="text-right flex-shrink-0">
-                                  <p className="text-xs text-muted-foreground">
-                                    Valor: {formatCurrency(Number(cobranca.valorSemIva || cobranca.valor))} €
-                                    {Math.abs(valorDiff) > 0.01 && (
-                                      <span className={valorDiff > 0 ? "text-orange-600" : "text-red-600"}> ({valorDiff > 0 ? "+" : ""}{formatCurrency(valorDiff)})</span>
-                                    )}
-                                  </p>
-                                  <p className="font-bold text-green-600">
-                                    Com: {formatCurrency(Number(cobranca.comissao || 0))} €
-                                    {!isMatch && (
-                                      <span className={`text-xs ml-1 ${comissaoDiff > 0 ? "text-orange-600" : "text-red-600"}`}>
-                                        ({comissaoDiff > 0 ? "+" : ""}{formatCurrency(comissaoDiff)})
-                                      </span>
-                                    )}
-                                  </p>
-                                </div>
-                              </div>
-                            </div>
-                          )
-                        })}
-                      </div>
-                    </div>
-                  )
-                })()}
-
-                {/* All cobrancas list */}
-                <div>
-                  <p className="text-sm font-medium text-foreground mb-3">
-                    Todas as cobranças ({availableCobrancas.filter(c =>
-                      !cobrancaSearch ||
-                      c.cliente?.nome?.toLowerCase().includes(cobrancaSearch.toLowerCase()) ||
-                      c.cliente?.codigo?.toLowerCase().includes(cobrancaSearch.toLowerCase()) ||
-                      c.fatura?.toLowerCase().includes(cobrancaSearch.toLowerCase())
-                    ).length} de {availableCobrancas.length}):
-                  </p>
-                  <div className="space-y-2 max-h-[40vh] overflow-y-auto">
-                    {availableCobrancas
-                      .filter(c =>
-                        !cobrancaSearch ||
-                        c.cliente?.nome?.toLowerCase().includes(cobrancaSearch.toLowerCase()) ||
-                        c.cliente?.codigo?.toLowerCase().includes(cobrancaSearch.toLowerCase()) ||
-                        c.fatura?.toLowerCase().includes(cobrancaSearch.toLowerCase())
-                      )
-                      .map((cobranca) => {
-                        const comissaoDiff = Number(linkingItem.item.valorComissaoPdf) - Number(cobranca.comissao || 0)
-                        const isMatch = Math.abs(comissaoDiff) <= 0.15
-                        const isLinked = cobranca.linkedToThisRec || cobranca.linkedToAny
-                        const isClientMatch = cobranca.clientMatch
-                        return (
-                          <div
-                            key={cobranca.id}
-                            className={`border-2 rounded-xl p-3 transition-all ${
-                              cobranca.linkedToThisRec
-                                ? "border-gray-300 bg-gray-100/50 dark:bg-gray-800/30 opacity-60 cursor-not-allowed"
-                                : isClientMatch && isMatch
-                                  ? "border-green-500 bg-green-100 dark:bg-green-950/40 hover:border-green-600 cursor-pointer hover:shadow-md ring-2 ring-green-500/30"
-                                  : isClientMatch
-                                    ? "border-blue-400 bg-blue-50 dark:bg-blue-950/30 hover:border-blue-500 cursor-pointer hover:shadow-md"
-                                    : isMatch
-                                      ? "border-green-300 bg-green-50/50 dark:bg-green-950/20 hover:border-green-500 cursor-pointer hover:shadow-md"
-                                      : "border-border hover:border-primary cursor-pointer hover:shadow-md"
-                            }`}
-                            onClick={() => !linking && !cobranca.linkedToThisRec && handleLinkCobranca(cobranca.id)}
-                          >
-                            <div className="flex items-center justify-between gap-4">
-                              <div className="flex-1 min-w-0">
-                                <div className="flex items-center gap-2 flex-wrap">
-                                  <span className="font-bold text-foreground truncate">{cobranca.cliente?.nome || "Sem nome"}</span>
-                                  <span className={`text-xs ${isClientMatch ? "text-blue-600 font-bold" : "text-muted-foreground"}`}>({cobranca.cliente?.codigo})</span>
-                                  {cobranca.linkedToThisRec && (
-                                    <span className="px-2 py-0.5 text-xs font-bold bg-gray-500 text-white rounded-full whitespace-nowrap">
-                                      Já ligada nesta reconciliação
-                                    </span>
-                                  )}
-                                  {!cobranca.linkedToThisRec && cobranca.linkedToAny && (
-                                    <span className="px-2 py-0.5 text-xs font-bold bg-purple-500 text-white rounded-full whitespace-nowrap">
-                                      Ligada noutra reconciliação
-                                    </span>
-                                  )}
-                                  {isClientMatch && !isLinked && (
-                                    <span className="px-2 py-0.5 text-xs font-bold bg-blue-500 text-white rounded-full whitespace-nowrap">
-                                      Mesmo cliente!
-                                    </span>
-                                  )}
-                                  {isMatch && !isLinked && (
-                                    <span className="px-2 py-0.5 text-xs font-bold bg-green-500 text-white rounded-full whitespace-nowrap">
-                                      Comissão confere!
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="flex items-center gap-3 text-xs text-muted-foreground mt-1">
-                                  <span>Fatura: {cobranca.fatura || <em className="text-orange-600">Sem número</em>}</span>
-                                  <span>Pago: {formatDate(cobranca.dataPago)}</span>
-                                  {cobranca.parcelas && cobranca.parcelas.length > 0 && (
-                                    <span className="text-purple-600">({cobranca.parcelas.length} parcela{cobranca.parcelas.length > 1 ? "s" : ""} paga)</span>
-                                  )}
-                                </div>
-                              </div>
-                              <div className="text-right flex-shrink-0">
-                                <p className="text-sm text-muted-foreground">Valor: {formatCurrency(Number(cobranca.valorSemIva || cobranca.valor))} €</p>
-                                <p className="text-lg font-bold text-green-600">
-                                  Com: {formatCurrency(Number(cobranca.comissao || 0))} €
-                                </p>
-                                {!isMatch && !cobranca.linkedToThisRec && (
-                                  <p className={`text-xs ${comissaoDiff > 0 ? "text-orange-600" : "text-red-600"}`}>
-                                    Dif: {comissaoDiff > 0 ? "+" : ""}{formatCurrency(comissaoDiff)} €
-                                  </p>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                        )
-                      })}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div className="flex justify-end mt-6 pt-4 border-t border-border">
-              <button
-                onClick={() => setLinkingItem(null)}
-                disabled={linking}
-                className="px-6 py-3 border-2 border-border rounded-xl font-bold text-foreground hover:bg-secondary transition disabled:opacity-50"
-              >
-                Fechar
-              </button>
             </div>
           </div>
         </div>
@@ -1314,17 +1012,17 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
                               </td>
                               <td className="px-4 py-3 text-center">
                                 <div className="flex items-center justify-center gap-1">
-                                  {/* Link button - shown for items without matching cobranca */}
-                                  {!item.corresponde && !item.resolvido && (item.tipoDiscrepancia === "PAGAMENTO_EXTRA_PDF" || item.tipoDiscrepancia === "COBRANCA_NAO_EXISTE") && (
+                                  {/* Paid on the map but not in the system: mark the prestação (or invoice) as paid */}
+                                  {!item.corresponde && !item.resolvido && item.tipoDiscrepancia === "PAGAMENTO_EXTRA_PDF" && item.cobrancaId && (
                                     <button
-                                      onClick={() => openLinkModal(rec.id, item)}
-                                      className="px-2 py-1 text-xs bg-purple-100 text-purple-700 rounded-lg hover:bg-purple-200 transition flex items-center gap-1 font-medium"
-                                      title="Ligar a uma cobrança existente"
+                                      onClick={() => handleMarcarPago(rec.id, item)}
+                                      className="px-2 py-1 text-xs bg-sky-100 text-sky-800 rounded-lg hover:bg-sky-200 transition flex items-center gap-1 font-semibold whitespace-nowrap"
+                                      title="Marcar esta prestação como paga no sistema, com a data do mapa"
                                     >
-                                      <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
+                                      <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 9V7a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2m2 4h10a2 2 0 002-2v-6a2 2 0 00-2-2H9a2 2 0 00-2 2v6a2 2 0 002 2zm7-5a2 2 0 11-4 0 2 2 0 014 0z" />
                                       </svg>
-                                      Ligar
+                                      Marcar pago
                                     </button>
                                   )}
                                   <button
@@ -1346,7 +1044,7 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
                                       Ajuste
                                     </button>
                                   )}
-                                  {!item.corresponde && !item.resolvido && item.tipoDiscrepancia !== "PAGAMENTO_EXTRA_PDF" && item.tipoDiscrepancia !== "COBRANCA_NAO_EXISTE" && (
+                                  {!item.corresponde && !item.resolvido && item.tipoDiscrepancia !== "PAGAMENTO_EXTRA_PDF" && (
                                     <button
                                       onClick={() => handleResolveWithNote(rec.id, item)}
                                       className="p-1.5 text-blue-500 hover:text-blue-700 hover:bg-blue-100 rounded-lg transition"
