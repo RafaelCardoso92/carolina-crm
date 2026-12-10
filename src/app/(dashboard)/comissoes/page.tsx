@@ -5,15 +5,22 @@ import { auth } from "@/lib/auth"
 import { userScopedWhere, getEffectiveUserId } from "@/lib/api-auth"
 import { getComissaoVendedorForDate } from "@/lib/comissao"
 import ComissoesView from "./ComissoesView"
+import ResumoAnual from "./ResumoAnual"
 
 const meses = [
   "", "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
   "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"
 ]
 
-export default async function ComissoesPage() {
+export default async function ComissoesPage({ searchParams }: { searchParams: Promise<{ ano?: string }> }) {
   const session = await auth()
   if (!session?.user) return null
+  const anoAtual = new Date().getFullYear()
+  const anosResumo = [...new Set([anoAtual, ...(await prisma.venda.findMany({
+    where: { cliente: userScopedWhere(session) }, select: { ano: true }, distinct: ["ano"]
+  })).map(v => v.ano)])].sort((a, b) => b - a)
+  const anoPedido = Number((await searchParams).ano)
+  const anoResumo = anosResumo.includes(anoPedido) ? anoPedido : anoAtual
 
   // Current effective commission rate + per-seller history (so the seller can
   // verify the rate actually applied to their cobranças)
@@ -82,7 +89,13 @@ export default async function ComissoesPage() {
   return (
     <div>
       <div className="mb-6">
-        <h1 className="text-2xl md:text-3xl font-bold text-foreground">Reconciliação de Comissões</h1>
+        <h1 className="text-2xl md:text-3xl font-bold text-foreground">Comissões</h1>
+      </div>
+
+      <ResumoAnual ano={anoResumo} userFilter={userScopedWhere(session)} anos={anosResumo} />
+
+      <div className="mb-6">
+        <h2 className="text-lg font-semibold text-foreground">Reconciliação de comissões</h2>
         <p className="text-muted-foreground mt-1">Compare os pagamentos do mapa de comissões com o sistema</p>
       </div>
 
