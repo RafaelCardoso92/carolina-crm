@@ -3,7 +3,7 @@ import type { Cliente } from "@prisma/client"
 import { auth } from "@/lib/auth"
 import { prisma } from "@/lib/prisma"
 import { getEffectiveUserId } from "@/lib/permissions"
-import { verificarLinha, atualizarTotais } from "@/lib/reconciliacao-comissoes"
+import { verificarLinha, atualizarTotais, chaveLinha } from "@/lib/reconciliacao-comissoes"
 
 // POST - Check the open items again against the current system data (after fixing payments, clients,
 // invoices), without uploading the PDF again. Resolved and hand-edited items are left as they are.
@@ -25,6 +25,10 @@ export async function POST(_request: NextRequest, { params }: { params: Promise<
     }
 
     const clientes = new Map<string, Cliente | null>()
+    const todas = await prisma.itemReconciliacaoComissao.findMany({
+      where: { reconciliacaoId: id }, select: { codigoClientePdf: true, numeroPdf: true, parcelaPdf: true }
+    })
+    const contexto = { mes: rec.mes, ano: rec.ano, linhas: new Set(todas.map(t => chaveLinha(t.codigoClientePdf, t.numeroPdf, t.parcelaPdf))) }
     let corrigidos = 0
     for (const item of rec.itens) {
       const v = await verificarLinha({
@@ -33,7 +37,7 @@ export async function POST(_request: NextRequest, { params }: { params: Promise<
         prestacao: item.parcelaPdf,
         valorLiquido: Number(item.valorLiquidoPdf),
         valorComissao: Number(item.valorComissaoPdf)
-      }, userId, clientes)
+      }, userId, clientes, contexto)
       if (v.corresponde) corrigidos++
       await prisma.itemReconciliacaoComissao.update({
         where: { id: item.id },

@@ -967,9 +967,16 @@ export default function ComissoesView({ reconciliacoes: initialReconciliacoes, m
                                 <span className="font-bold text-blue-600 text-base">{formatCurrency(item.valorComissaoPdf)} €</span>
                               </td>
                               <td className="px-4 py-3 text-right">
-                                <span className={`font-bold text-base ${item.comissaoSistema !== null ? "text-green-600" : "text-muted-foreground"}`}>
-                                  {item.comissaoSistema !== null ? `${formatCurrency(item.comissaoSistema)} €` : "-"}
-                                </span>
+                                {item.comissaoSistema === null && item.resolvido ? (
+                                  // Resolved with nothing in the system to compare: counts with the map's value (Carolina 2026-12-11)
+                                  <span className="font-bold text-base text-green-600" title="Resolvido: conta com o valor do mapa">
+                                    {formatCurrency(item.valorComissaoPdf)} €
+                                  </span>
+                                ) : (
+                                  <span className={`font-bold text-base ${item.comissaoSistema !== null ? "text-green-600" : "text-muted-foreground"}`}>
+                                    {item.comissaoSistema !== null ? `${formatCurrency(item.comissaoSistema)} €` : "-"}
+                                  </span>
+                                )}
                               </td>
                               <td className="px-4 py-3 text-center">
                                 {comissaoDiff !== null ? (

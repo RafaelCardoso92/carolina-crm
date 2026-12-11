@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { auth } from "@/lib/auth"
 import { prisma } from "@/lib/prisma"
 import { getEffectiveUserId } from "@/lib/permissions"
+import { atualizarTotais } from "@/lib/reconciliacao-comissoes"
 import type { UpdateItemComissaoRequest } from "@/types/reconciliacao-comissoes"
 
 // PATCH - Update item resolution status or edit values (ALWAYS user-scoped - personal data)
@@ -119,36 +120,9 @@ export async function PATCH(
       }
     })
     
-    // Update reconciliation counters
-    const reconciliacao = await prisma.reconciliacaoComissoes.findUnique({
-      where: { id },
-      include: {
-        itens: true
-      }
-    })
-    
-    if (reconciliacao) {
-      const itensCorretos = reconciliacao.itens.filter(i => i.corresponde || i.resolvido).length
-      const itensComProblema = reconciliacao.itens.filter(i => !i.corresponde && !i.resolvido).length
-      
-      // Update state based on items
-      let estado = reconciliacao.estado
-      if (itensComProblema === 0) {
-        estado = "APROVADA"
-      } else if (itensCorretos > 0 && itensComProblema > 0) {
-        estado = "EM_REVISAO"
-      }
-      
-      await prisma.reconciliacaoComissoes.update({
-        where: { id },
-        data: {
-          itensCorretos,
-          itensComProblema,
-          estado
-        }
-      })
-    }
-    
+    // Counters, totals and state from the items (resolved lines now count in the totals too)
+    await atualizarTotais(id)
+
     return NextResponse.json({
       success: true,
       item

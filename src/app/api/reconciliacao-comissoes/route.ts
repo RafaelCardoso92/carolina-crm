@@ -8,7 +8,7 @@ import { randomUUID } from "crypto"
 import { exec } from "child_process"
 import { promisify } from "util"
 import type { Cliente } from "@prisma/client"
-import { verificarLinha, comNumeros } from "@/lib/reconciliacao-comissoes"
+import { verificarLinha, comNumeros, chaveLinha } from "@/lib/reconciliacao-comissoes"
 import type {
   ComissoesReconciliacaoResponse,
   ComissoesReconciliacaoListResponse,
@@ -255,8 +255,9 @@ export async function POST(request: NextRequest) {
 
     // One item per PDF line, checked by the shared rule (also used by "Reverificar")
     const clientes = new Map<string, Cliente | null>()
+    const contexto = { mes, ano, linhas: new Set(parsed.linhas.map(l => chaveLinha(l.entidade, l.numero, l.prestacao))) }
     for (const linha of parsed.linhas) {
-      const v = await verificarLinha(linha, userId, clientes)
+      const v = await verificarLinha(linha, userId, clientes, contexto)
       if (v.corresponde) itensCorretos++
       else itensComProblema++
       if (v.comissaoSistema !== null) {
